@@ -4,9 +4,11 @@
 
 **面向现代Linux VPS的一键运维脚本工具箱 · 全中文小白友好交互**
 
-[[https://img.shields.io/badge/官网-kostool.cn-509849?style=flat-square]](https://kostool.cn/)
-[[https://img.shields.io/badge/版本-V7.0.0-3b7a35?style=flat-square]](https://kostool.cn/)
-[[https://img.shields.io/badge/支持系统-Debian%20|%20Ubuntu%20|%20CentOS%20|%20Rocky%20|%20Alma%20|%20Alpine-244f20?style=flat-square]](https://kostool.cn/)
+<p align="center">
+  <a href="https://kostool.cn"><img src="https://img.shields.io/badge/官网-kostool.cn-509849?style=flat-square" alt="官网"></a>
+  <a href="https://kostool.cn"><img src="https://img.shields.io/badge/版本-V7.0.0-3b7a35?style=flat-square" alt="版本"></a>
+  <img src="https://img.shields.io/badge/支持系统-Debian%20%7C%20Ubuntu%20%7C%20CentOS%20%7C%20Rocky%20%7C%20Alma%20%7C%20Alpine-244f20?style=flat-square" alt="支持系统">
+</p>
 
 [官方网站](https://kostool.cn/) · [官方论坛](https://bbs.kostool.cn/) · [CC一键脚本库](https://cloudcone.cc/vps-tools.html) · [站长笔记岛](https://bijidao.org/)
 
