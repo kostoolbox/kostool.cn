@@ -39,6 +39,8 @@ wget -qO- https://kostool.cn | sh
 
 > 首次运行会自动安装快捷指令，后续在终端直接输入 `kostool.cn` 即可随时呼出菜单并按需同步云端最新模块。
 
+![imagee9bdbb01d3c37f12.png](https://img.f2k.pub/images/2026/12/16/imagee9bdbb01d3c37f12.png)
+
 ---
 
 ## 7周年核心升级
