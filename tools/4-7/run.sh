@@ -1,0 +1,17 @@
+#!/bin/bash
+MOD_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+TOOLS_DIR="$(cd "$MOD_DIR/.." && pwd)"
+export TOOLS_DIR
+source "$TOOLS_DIR/common/os.sh"
+
+title "NetQuality网络质量深度体检"
+tip "全面检测这台服务器的国内三网回程线路、国际互联和延迟抖动情况，帮你一眼看懂线路好不好。"
+info "脚本来源：NetQuality官方脚本 (Net.Check.Place)"
+line
+ask go "确认立即开始体检吗？(直接回车开始，输入n取消): "
+if [[ "$go" =~ ^[Nn]$ ]]; then
+    info "已取消操作。"
+    exit 0
+fi
+info "正在启动，请稍候..."
+bash <(curl -Ls https://Net.Check.Place) -4 -y
