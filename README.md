@@ -28,12 +28,12 @@
 
 **首选命令（curl）：**
 ```bash
-bash <(curl -fsSL [https://kostool.cn](https://kostool.cn))
+bash <(curl -fsSL https://kostool.cn)
 ```
 
 **备用命令（wget）：**
 ```bash
-wget -qO- [https://kostool.cn](https://kostool.cn) | sh
+wget -qO- https://kostool.cn | sh
 ```
 
 > 首次运行会自动安装快捷指令，后续在终端直接输入 `kostool.cn` 即可随时呼出菜单并按需同步云端最新模块。
