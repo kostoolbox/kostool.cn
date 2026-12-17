@@ -1,4 +1,5 @@
 #!/bin/bash
+# 更新日志 [2026-12-17 13:00:26 北京时间]: 搜索改用grep -iqF防正则报错、修复云端模式因本地文件未下载导致无法直接运行模块的问题
 MOD_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TOOLS_DIR="$(cd "$MOD_DIR/.." && pwd)"
 export TOOLS_DIR
@@ -17,7 +18,7 @@ line
 matches=()
 while IFS='|' read -r mod cat status name keys; do
     [[ -z "$mod" || "$mod" == \#* ]] && continue
-    if echo "$mod $cat $name $keys" | grep -iq "$kw"; then
+    if echo "$mod $cat $name $keys" | grep -iqF "$kw"; then
         matches+=("$mod")
         info "编号 ${C_GREEN}${mod}${C_RESET}  [${cat}] ${name}"
     fi
@@ -30,7 +31,7 @@ if [ ${#matches[@]} -eq 0 ]; then
 fi
 
 ask pick "输入上面的功能编号即可直接运行(例如1-2，直接回车返回): "
-if [ -n "$pick" ] && [ -f "$TOOLS_DIR/$pick/run.sh" ]; then
+if [ -n "$pick" ] && { grep -q "^${pick}|" "$TOOLS_DIR/common/modules.conf" 2>/dev/null || [ -f "$TOOLS_DIR/$pick/run.sh" ]; }; then
     run_tool "$pick"
 elif [ -n "$pick" ]; then
     err "没有编号为「${pick}」的功能，请核对后再试。"

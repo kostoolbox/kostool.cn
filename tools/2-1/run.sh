@@ -1,4 +1,5 @@
 #!/bin/bash
+# 更新日志 [2026-12-17 13:00:26 北京时间]: 清理sshd_config.d其他文件冲突Port、修复sshd -t失败时未回滚ssh.socket.d/override.conf的问题并补充备份还原提示
 MOD_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TOOLS_DIR="$(cd "$MOD_DIR/.." && pwd)"
 export TOOLS_DIR
@@ -40,12 +41,19 @@ cp "$SSHD_CFG" "$bak_file"
 ok "已自动备份原来的SSH配置文件，防止出错。"
 
 if [ -d /etc/ssh/sshd_config.d ]; then
-    mkdir -p /etc/ssh/sshd_config.d
+    for cf in /etc/ssh/sshd_config.d/*.conf; do
+        [ -f "$cf" ] || continue
+        [ "$cf" = "/etc/ssh/sshd_config.d/99-kos-ssh-port.conf" ] && continue
+        if grep -qE '^[[:space:]]*Port[[:space:]]+[0-9]+' "$cf" 2>/dev/null; then
+            sed -i -E 's/^([[:space:]]*Port[[:space:]]+[0-9]+)/#KOS_BAK# \1/' "$cf"
+        fi
+    done
     echo "Port ${new_port}" > /etc/ssh/sshd_config.d/99-kos-ssh-port.conf
 fi
 sed -i -E '/^[[:space:]]*#?[[:space:]]*Port[[:space:]]+[0-9]+/d' "$SSHD_CFG"
 echo "Port ${new_port}" >> "$SSHD_CFG"
 
+socket_overridden=0
 if [ "$INIT_SYS" = "systemd" ] && systemctl is-active --quiet ssh.socket 2>/dev/null; then
     info "检测到新版系统端口托管模式，正在同步更新监听端口..."
     mkdir -p /etc/systemd/system/ssh.socket.d
@@ -54,6 +62,7 @@ if [ "$INIT_SYS" = "systemd" ] && systemctl is-active --quiet ssh.socket 2>/dev/
 ListenStream=
 ListenStream=${new_port}
 EOF
+    socket_overridden=1
     systemctl daemon-reload
 fi
 
@@ -61,6 +70,15 @@ if ! sshd -t 2>/dev/null; then
     err "新配置检测未通过，已自动还原为旧配置，不会影响你当前连接！"
     cp "$bak_file" "$SSHD_CFG"
     rm -f /etc/ssh/sshd_config.d/99-kos-ssh-port.conf
+    if [ -d /etc/ssh/sshd_config.d ]; then
+        for cf in /etc/ssh/sshd_config.d/*.conf; do
+            [ -f "$cf" ] && sed -i 's/^#KOS_BAK# //' "$cf" 2>/dev/null || true
+        done
+    fi
+    if [ "$socket_overridden" -eq 1 ]; then
+        rm -f /etc/systemd/system/ssh.socket.d/override.conf
+        systemctl daemon-reload >/dev/null 2>&1 || true
+    fi
     exit 1
 fi
 ok "新端口配置安全检查通过。"
@@ -97,6 +115,6 @@ if command -v ss >/dev/null 2>&1 && ss -tln 2>/dev/null | grep -qE ":${new_port}
     info "  3. 重新开一个新的SSH软件窗口，用新端口${new_port}测试登录成功后，再关掉当前窗口。"
     line
 else
-    err "未检测到新端口${new_port}正常启动，请千万不要关闭当前窗口，先检查SSH服务状态！"
+    err "未检测到新端口${new_port}正常启动，请千万不要关闭当前窗口！如需立刻还原旧配置可执行：cp ${bak_file} ${SSHD_CFG}"
     exit 1
 fi

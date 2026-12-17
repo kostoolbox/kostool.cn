@@ -1,4 +1,5 @@
 #!/bin/bash
+# 更新日志 [2026-12-17 13:00:26 北京时间]: 配合ask改stderr修复crontab写入被提示语污染的致命Bug、转义URL中的%防crontab截断并校验单引号与写入结果
 MOD_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TOOLS_DIR="$(cd "$MOD_DIR/.." && pwd)"
 export TOOLS_DIR
@@ -62,16 +63,20 @@ list_crons() {
 add_url_cron() {
     tip "适合网站定时采集、自动触发签到或保活接口，服务器会按时悄悄访问一次你填的网址。"
     ask url "请输入要定时访问的完整网址(例如 https://example.com/cron.php): "
-    if [[ ! "$url" =~ ^https?:// ]]; then
-        err "网址必须以 http:// 或 https:// 开头！"
+    if [[ ! "$url" =~ ^https?:// ]] || [[ "$url" == *"'"* ]]; then
+        err "网址格式不对（必须以 http:// 或 https:// 开头且不能包含单引号）！"
         return 1
     fi
     local expr
     expr=$(pick_schedule)
     [ -z "$expr" ] && { warn "已取消添加。"; return 0; }
 
-    local job="${expr} curl -fsS --max-time 15 '${url}' >/dev/null 2>&1"
-    (crontab -l 2>/dev/null || true; echo "$job") | crontab -
+    local cron_url="${url//%/\%}"
+    local job="${expr} curl -fsS --max-time 15 '${cron_url}' >/dev/null 2>&1"
+    if ! (crontab -l 2>/dev/null || true; echo "$job") | crontab -; then
+        err "写入定时任务失败，请检查时间规则格式是否正确！"
+        return 1
+    fi
     ok "定时访问网址任务已添加成功！"
     info "生效规则：${job}"
 }
@@ -85,7 +90,10 @@ add_cmd_cron() {
     [ -z "$expr" ] && { warn "已取消添加。"; return 0; }
 
     local job="${expr} ${cmd}"
-    (crontab -l 2>/dev/null || true; echo "$job") | crontab -
+    if ! (crontab -l 2>/dev/null || true; echo "$job") | crontab -; then
+        err "写入定时任务失败，请检查时间规则格式是否正确！"
+        return 1
+    fi
     ok "定时执行命令任务已添加成功！"
     info "生效规则：${job}"
 }

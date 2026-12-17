@@ -3,6 +3,7 @@
 # KOS工具箱通用Linux跨发行版公共适配层
 # 支持: Debian / Ubuntu / CentOS / Rocky / Alma / Alpine
 # ==============================================================================
+# 更新日志 [2026-12-17 13:00:26 北京时间]: ask提示改输出至stderr防污染命令替换、修复ufw非root探测、分层修复iptables/nftables恢复优先级与systemd启动时序、修正FW_TYPE=none返回码与get_ssh_port优先级、强化IPv6校验并新增fw_unallow_ip/is_ipv4_in_cidr
 
 if [ -n "${KOS_OS_LIB_LOADED:-}" ]; then
     return 0 2>/dev/null || exit 0
@@ -35,7 +36,7 @@ title(){ echo -e "${KOS_TAG} ${C_GREEN}=== $* ===${C_RESET}"; }
 ask() {
     local _var="$1"
     shift
-    printf "${KOS_TAG} %b" "$*"
+    printf "${KOS_TAG} %b" "$*" >&2
     read -r "$_var"
 }
 
@@ -127,7 +128,7 @@ detect_os() {
     fi
 
     FW_TYPE="none"
-    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "Status: active"; then
+    if command -v ufw >/dev/null 2>&1 && { ufw status 2>/dev/null | grep -qi "Status: active" || { [ "$(id -u)" -ne 0 ] && grep -qi "^ENABLED=yes" /etc/ufw/ufw.conf 2>/dev/null; }; }; then
         FW_TYPE="ufw"
     elif command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null; then
         FW_TYPE="firewalld"
@@ -230,33 +231,36 @@ NFT_FILE="$KOS_FW_DIR/fw_nftables.list"
 if [ -s "$IPT_FILE" ] && command -v iptables >/dev/null 2>&1; then
     IPT=$(command -v iptables)
     IP6T=$(command -v ip6tables 2>/dev/null || true)
-    while read -r action a1 a2; do
-        [ -z "$action" ] && continue
-        case "$action" in
-            PORT_ALLOW)
-                "$IPT" -C INPUT -p "$a1" --dport "$a2" -j ACCEPT 2>/dev/null || "$IPT" -I INPUT -p "$a1" --dport "$a2" -j ACCEPT 2>/dev/null
-                [ -n "$IP6T" ] && { "$IP6T" -C INPUT -p "$a1" --dport "$a2" -j ACCEPT 2>/dev/null || "$IP6T" -I INPUT -p "$a1" --dport "$a2" -j ACCEPT 2>/dev/null; }
-                ;;
-            PORT_DROP)
-                "$IPT" -C INPUT ! -i lo -p "$a1" --dport "$a2" -j DROP 2>/dev/null || "$IPT" -I INPUT ! -i lo -p "$a1" --dport "$a2" -j DROP 2>/dev/null
-                [ -n "$IP6T" ] && { "$IP6T" -C INPUT ! -i lo -p "$a1" --dport "$a2" -j DROP 2>/dev/null || "$IP6T" -I INPUT ! -i lo -p "$a1" --dport "$a2" -j DROP 2>/dev/null; }
-                ;;
-            IP_DROP)
+    # 按优先级分层头插：先端口，再黑名单，最后白名单（头插后白名单位于链最顶部，优先级最高）
+    for pass in PORT IP_DROP IP_ALLOW; do
+        while read -r action a1 a2; do
+            [ -z "$action" ] && continue
+            if [ "$pass" = "PORT" ]; then
+                case "$action" in
+                    PORT_ALLOW)
+                        "$IPT" -C INPUT -p "$a1" --dport "$a2" -j ACCEPT 2>/dev/null || "$IPT" -I INPUT -p "$a1" --dport "$a2" -j ACCEPT 2>/dev/null
+                        [ -n "$IP6T" ] && { "$IP6T" -C INPUT -p "$a1" --dport "$a2" -j ACCEPT 2>/dev/null || "$IP6T" -I INPUT -p "$a1" --dport "$a2" -j ACCEPT 2>/dev/null; }
+                        ;;
+                    PORT_DROP)
+                        "$IPT" -C INPUT ! -i lo -p "$a1" --dport "$a2" -j DROP 2>/dev/null || "$IPT" -I INPUT ! -i lo -p "$a1" --dport "$a2" -j DROP 2>/dev/null
+                        [ -n "$IP6T" ] && { "$IP6T" -C INPUT ! -i lo -p "$a1" --dport "$a2" -j DROP 2>/dev/null || "$IP6T" -I INPUT ! -i lo -p "$a1" --dport "$a2" -j DROP 2>/dev/null; }
+                        ;;
+                esac
+            elif [ "$pass" = "IP_DROP" ] && [ "$action" = "IP_DROP" ]; then
                 if [[ "$a1" == *:* ]]; then
                     [ -n "$IP6T" ] && { "$IP6T" -C INPUT -s "$a1" -j DROP 2>/dev/null || "$IP6T" -I INPUT -s "$a1" -j DROP 2>/dev/null; }
                 else
                     "$IPT" -C INPUT -s "$a1" -j DROP 2>/dev/null || "$IPT" -I INPUT -s "$a1" -j DROP 2>/dev/null
                 fi
-                ;;
-            IP_ALLOW)
+            elif [ "$pass" = "IP_ALLOW" ] && [ "$action" = "IP_ALLOW" ]; then
                 if [[ "$a1" == *:* ]]; then
                     [ -n "$IP6T" ] && { "$IP6T" -C INPUT -s "$a1" -j ACCEPT 2>/dev/null || "$IP6T" -I INPUT -s "$a1" -j ACCEPT 2>/dev/null; }
                 else
                     "$IPT" -C INPUT -s "$a1" -j ACCEPT 2>/dev/null || "$IPT" -I INPUT -s "$a1" -j ACCEPT 2>/dev/null
                 fi
-                ;;
-        esac
-    done < "$IPT_FILE"
+            fi
+        done < "$IPT_FILE"
+    done
 fi
 
 if [ -s "$NFT_FILE" ] && command -v nft >/dev/null 2>&1; then
@@ -264,45 +268,47 @@ if [ -s "$NFT_FILE" ] && command -v nft >/dev/null 2>&1; then
     "$NFT" add table inet kos_fw 2>/dev/null || true
     "$NFT" add chain inet kos_fw input '{ type filter hook input priority 0; policy accept; }' 2>/dev/null || true
     "$NFT" flush chain inet kos_fw input 2>/dev/null || true
-    while read -r action a1 a2; do
-        [ -z "$action" ] && continue
-        case "$action" in
-            PORT_ALLOW)
-                local_p="${a2/:/-}"
-                "$NFT" add rule inet kos_fw input "$a1" dport "$local_p" accept 2>/dev/null || true
-                ;;
-            PORT_DROP)
-                local_p="${a2/:/-}"
-                "$NFT" add rule inet kos_fw input iifname != "lo" "$a1" dport "$local_p" drop 2>/dev/null || true
-                ;;
-            IP_DROP)
-                if [[ "$a1" == *:* ]]; then
-                    "$NFT" add rule inet kos_fw input ip6 saddr "$a1" drop 2>/dev/null || true
-                else
-                    "$NFT" add rule inet kos_fw input ip saddr "$a1" drop 2>/dev/null || true
-                fi
-                ;;
-            IP_ALLOW)
+    # nft为尾插法：先白名单，再黑名单，最后端口规则，与iptables优先级保持一致
+    for pass in IP_ALLOW IP_DROP PORT; do
+        while read -r action a1 a2; do
+            [ -z "$action" ] && continue
+            if [ "$pass" = "IP_ALLOW" ] && [ "$action" = "IP_ALLOW" ]; then
                 if [[ "$a1" == *:* ]]; then
                     "$NFT" add rule inet kos_fw input ip6 saddr "$a1" accept 2>/dev/null || true
                 else
                     "$NFT" add rule inet kos_fw input ip saddr "$a1" accept 2>/dev/null || true
                 fi
-                ;;
-        esac
-    done < "$NFT_FILE"
+            elif [ "$pass" = "IP_DROP" ] && [ "$action" = "IP_DROP" ]; then
+                if [[ "$a1" == *:* ]]; then
+                    "$NFT" add rule inet kos_fw input ip6 saddr "$a1" drop 2>/dev/null || true
+                else
+                    "$NFT" add rule inet kos_fw input ip saddr "$a1" drop 2>/dev/null || true
+                fi
+            elif [ "$pass" = "PORT" ]; then
+                case "$action" in
+                    PORT_ALLOW)
+                        local_p="${a2/:/-}"
+                        "$NFT" add rule inet kos_fw input "$a1" dport "$local_p" accept 2>/dev/null || true
+                        ;;
+                    PORT_DROP)
+                        local_p="${a2/:/-}"
+                        "$NFT" add rule inet kos_fw input iifname != "lo" "$a1" dport "$local_p" drop 2>/dev/null || true
+                        ;;
+                esac
+            fi
+        done < "$NFT_FILE"
+    done
 fi
 EOF
     chmod 755 "$KOS_FW_RESTORE"
 
     case "$INIT_SYS" in
         systemd)
-            if [ ! -f /etc/systemd/system/kos-fw-restore.service ]; then
-                cat > /etc/systemd/system/kos-fw-restore.service <<EOF
+            cat > /etc/systemd/system/kos-fw-restore.service <<EOF
 [Unit]
 Description=KOS Firewall Rules Restore
-After=network-pre.target
-Wants=network-pre.target
+After=network-online.target netfilter-persistent.service iptables.service ip6tables.service nftables.service docker.service
+Wants=network-online.target
 
 [Service]
 Type=oneshot
@@ -312,8 +318,7 @@ RemainAfterExit=yes
 [Install]
 WantedBy=multi-user.target
 EOF
-                systemctl daemon-reload >/dev/null 2>&1 || true
-            fi
+            systemctl daemon-reload >/dev/null 2>&1 || true
             systemctl enable kos-fw-restore.service >/dev/null 2>&1 || true
             ;;
         openrc)
@@ -339,33 +344,36 @@ _fw_apply_nft() {
     nft add chain inet kos_fw input '{ type filter hook input priority 0; policy accept; }' 2>/dev/null || true
     nft flush chain inet kos_fw input 2>/dev/null || true
     [ -s "$KOS_FW_NFT_FILE" ] || return 0
-    while read -r action a1 a2; do
-        [ -z "$action" ] && continue
-        case "$action" in
-            PORT_ALLOW)
-                local np="${a2/:/-}"
-                nft add rule inet kos_fw input "$a1" dport "$np" accept 2>/dev/null || true
-                ;;
-            PORT_DROP)
-                local np="${a2/:/-}"
-                nft add rule inet kos_fw input iifname != "lo" "$a1" dport "$np" drop 2>/dev/null || true
-                ;;
-            IP_DROP)
-                if _is_ipv6_addr "$a1"; then
-                    nft add rule inet kos_fw input ip6 saddr "$a1" drop 2>/dev/null || true
-                else
-                    nft add rule inet kos_fw input ip saddr "$a1" drop 2>/dev/null || true
-                fi
-                ;;
-            IP_ALLOW)
+    local pass action a1 a2 np
+    for pass in IP_ALLOW IP_DROP PORT; do
+        while read -r action a1 a2; do
+            [ -z "$action" ] && continue
+            if [ "$pass" = "IP_ALLOW" ] && [ "$action" = "IP_ALLOW" ]; then
                 if _is_ipv6_addr "$a1"; then
                     nft add rule inet kos_fw input ip6 saddr "$a1" accept 2>/dev/null || true
                 else
                     nft add rule inet kos_fw input ip saddr "$a1" accept 2>/dev/null || true
                 fi
-                ;;
-        esac
-    done < "$KOS_FW_NFT_FILE"
+            elif [ "$pass" = "IP_DROP" ] && [ "$action" = "IP_DROP" ]; then
+                if _is_ipv6_addr "$a1"; then
+                    nft add rule inet kos_fw input ip6 saddr "$a1" drop 2>/dev/null || true
+                else
+                    nft add rule inet kos_fw input ip saddr "$a1" drop 2>/dev/null || true
+                fi
+            elif [ "$pass" = "PORT" ]; then
+                case "$action" in
+                    PORT_ALLOW)
+                        np="${a2/:/-}"
+                        nft add rule inet kos_fw input "$a1" dport "$np" accept 2>/dev/null || true
+                        ;;
+                    PORT_DROP)
+                        np="${a2/:/-}"
+                        nft add rule inet kos_fw input iifname != "lo" "$a1" dport "$np" drop 2>/dev/null || true
+                        ;;
+                esac
+            fi
+        done < "$KOS_FW_NFT_FILE"
+    done
 }
 
 fw_open_port() {
@@ -416,7 +424,8 @@ fw_open_port() {
             _fw_install_boot_hook
             ;;
         *)
-            return 0
+            err "当前系统未检测到可用的本机防火墙，无法放行端口！"
+            return 1
             ;;
     esac
 }
@@ -453,15 +462,16 @@ fw_close_port() {
             fi
             _fw_record_del "$KOS_FW_IPT_FILE" "PORT_ALLOW ${proto} ${port}"
 
-            local policy
+            local policy has_accept=0
             policy=$(iptables -L INPUT -n 2>/dev/null | awk 'NR==1{print $4}' | tr -d ')')
-            if [ "$policy" = "ACCEPT" ]; then
+            iptables -S INPUT 2>/dev/null | grep -qE -- "-p ${proto}.*--dport ${port}( |$).*ACCEPT" && has_accept=1
+            if [ "$policy" = "ACCEPT" ] || [ "$has_accept" -eq 1 ]; then
                 if ! iptables -C INPUT ! -i lo -p "$proto" --dport "$port" -j DROP 2>/dev/null; then
-                    iptables -I INPUT ! -i lo -p "$proto" --dport "$port" -j DROP 2>/dev/null
+                    iptables -I INPUT ! -i lo -p "$proto" --dport "$port" -j DROP 2>/dev/null || return 1
                 fi
                 if command -v ip6tables >/dev/null 2>&1; then
                     if ! ip6tables -C INPUT ! -i lo -p "$proto" --dport "$port" -j DROP 2>/dev/null; then
-                        ip6tables -I INPUT ! -i lo -p "$proto" --dport "$port" -j DROP 2>/dev/null
+                        ip6tables -I INPUT ! -i lo -p "$proto" --dport "$port" -j DROP 2>/dev/null || true
                     fi
                 fi
                 _fw_record_add "$KOS_FW_IPT_FILE" "PORT_DROP ${proto} ${port}"
@@ -471,11 +481,12 @@ fw_close_port() {
         nftables)
             _fw_record_del "$KOS_FW_NFT_FILE" "PORT_ALLOW ${proto} ${port}"
             _fw_record_add "$KOS_FW_NFT_FILE" "PORT_DROP ${proto} ${port}"
-            _fw_apply_nft
+            _fw_apply_nft || return 1
             _fw_install_boot_hook
             ;;
         *)
-            return 0
+            err "当前系统未检测到可用的本机防火墙，无法关闭端口！"
+            return 1
             ;;
     esac
 }
@@ -601,14 +612,50 @@ fw_allow_ip() {
     esac
 }
 
+fw_unallow_ip() {
+    local ip="$1"
+    case "$FW_TYPE" in
+        ufw)
+            ufw delete allow from "$ip" to any >/dev/null 2>&1 || true
+            ;;
+        firewalld)
+            local fam="ipv4"
+            _is_ipv6_addr "$ip" && fam="ipv6"
+            firewall-cmd --permanent --remove-rich-rule="rule family='${fam}' source address='${ip}' accept" >/dev/null 2>&1 || true
+            firewall-cmd --reload >/dev/null 2>&1 || true
+            ;;
+        iptables)
+            local cmd="iptables"
+            if _is_ipv6_addr "$ip"; then
+                command -v ip6tables >/dev/null 2>&1 || return 1
+                cmd="ip6tables"
+            fi
+            while "$cmd" -C INPUT -s "$ip" -j ACCEPT 2>/dev/null; do
+                "$cmd" -D INPUT -s "$ip" -j ACCEPT 2>/dev/null || break
+            done
+            _fw_record_del "$KOS_FW_IPT_FILE" "IP_ALLOW ${ip}"
+            _fw_install_boot_hook
+            ;;
+        nftables)
+            _fw_record_del "$KOS_FW_NFT_FILE" "IP_ALLOW ${ip}"
+            _fw_apply_nft || return 1
+            _fw_install_boot_hook
+            ;;
+        *)
+            err "当前系统未检测到可用的本机防火墙，无法移除白名单！"
+            return 1
+            ;;
+    esac
+}
+
 # -------------------- SSH与网络辅助 --------------------
 get_ssh_port() {
     local port=""
-    if [ -f /etc/ssh/sshd_config ]; then
-        port=$(grep -E '^[[:space:]]*Port[[:space:]]+[0-9]+' /etc/ssh/sshd_config 2>/dev/null | tail -n 1 | awk '{print $2}')
+    if [ -d /etc/ssh/sshd_config.d ]; then
+        port=$(grep -hE '^[[:space:]]*Port[[:space:]]+[0-9]+' /etc/ssh/sshd_config.d/*.conf 2>/dev/null | head -n 1 | awk '{print $2}')
     fi
-    if [ -z "$port" ] && [ -d /etc/ssh/sshd_config.d ]; then
-        port=$(grep -hE '^[[:space:]]*Port[[:space:]]+[0-9]+' /etc/ssh/sshd_config.d/*.conf 2>/dev/null | tail -n 1 | awk '{print $2}')
+    if [ -z "$port" ] && [ -f /etc/ssh/sshd_config ]; then
+        port=$(grep -E '^[[:space:]]*Port[[:space:]]+[0-9]+' /etc/ssh/sshd_config 2>/dev/null | head -n 1 | awk '{print $2}')
     fi
     echo "${port:-22}"
 }
@@ -638,11 +685,40 @@ is_valid_ip_or_cidr() {
         return 0
     fi
     [[ "$input" =~ ^[0-9a-fA-F:]+(/[0-9]{1,3})?$ ]] && [[ "$input" == *:* ]] || return 1
+    local addr="${input%%/*}"
     if [[ "$input" == */* ]]; then
         local mask="${input##*/}"
         [ "$mask" -ge 0 ] && [ "$mask" -le 128 ] 2>/dev/null || return 1
     fi
-    return 0
+    [[ "$addr" == *:::* ]] && return 1
+    local dbl="${addr//::/}"
+    [ $(( (${#addr} - ${#dbl}) / 2 )) -gt 1 ] && return 1
+    local segs
+    segs=$(echo "$addr" | awk -F: '{
+        if (NF > 8) { print "BAD"; exit }
+        if ($0 !~ /::/ && NF != 8) { print "BAD"; exit }
+        for (i=1; i<=NF; i++) if (length($i) > 4) { print "BAD"; exit }
+        print "OK"
+    }')
+    [ "$segs" = "OK" ]
+}
+
+is_ipv4_in_cidr() {
+    local ip="$1"
+    local cidr="$2"
+    is_valid_ipv4_or_cidr "$ip" || return 1
+    is_valid_ipv4_or_cidr "$cidr" || return 1
+    [[ "$ip" == */* ]] && ip="${ip%%/*}"
+    local net="${cidr%%/*}"
+    local prefix=32
+    [[ "$cidr" == */* ]] && prefix="${cidr##*/}"
+    awk -v ip="$ip" -v net="$net" -v p="$prefix" '
+    function to_int(a,   x) { split(a, x, "."); return ((x[1]*256+x[2])*256+x[3])*256+x[4]; }
+    BEGIN {
+        if (p == 0) exit 0;
+        div = 2^(32 - p);
+        exit (int(to_int(ip)/div) == int(to_int(net)/div)) ? 0 : 1;
+    }'
 }
 
 # -------------------- 模块调度器（支持本地直跑 + 云端按需热拉取） --------------------

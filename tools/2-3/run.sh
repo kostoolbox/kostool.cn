@@ -1,4 +1,5 @@
 #!/bin/bash
+# 更新日志 [2026-12-17 13:00:26 北京时间]: 按当前防火墙类型自动匹配Fail2ban的banaction(兼容Debian12纯nftables)、卸载停止服务适配多init系统
 MOD_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TOOLS_DIR="$(cd "$MOD_DIR/.." && pwd)"
 export TOOLS_DIR
@@ -68,18 +69,26 @@ install_f2b() {
     local ignore_list="127.0.0.1/8 ::1"
     [ -n "$client_ip" ] && ignore_list="${ignore_list} ${client_ip}"
 
+    local banaction="iptables-multiport"
+    case "$FW_TYPE" in
+        nftables)  banaction="nftables-multiport" ;;
+        ufw)       banaction="ufw" ;;
+        firewalld) banaction="firewallcmd-rich-rules" ;;
+    esac
+
     mkdir -p /etc/fail2ban/jail.d
     cat > "$JAIL_LOCAL" <<EOF
 [DEFAULT]
-ignoreip = ${ignore_list}
-bantime  = ${bantime}
-findtime = 600
-maxretry = ${maxretry}
+ignoreip  = ${ignore_list}
+bantime   = ${bantime}
+findtime  = 600
+maxretry  = ${maxretry}
+banaction = ${banaction}
 
 [sshd]
-enabled  = true
-port     = ${ssh_port}
-backend  = ${backend}
+enabled   = true
+port      = ${ssh_port}
+backend   = ${backend}
 EOF
 
     svc_enable fail2ban
@@ -113,7 +122,11 @@ unban_f2b() {
 uninstall_f2b() {
     ask ack "确认彻底卸载防暴力破解保护(Fail2ban)吗？输入y确认，直接回车取消: "
     [[ ! "$ack" =~ ^[Yy]$ ]] && { info "已取消卸载。"; return 0; }
-    systemctl stop fail2ban >/dev/null 2>&1 || true
+    case "$INIT_SYS" in
+        systemd) systemctl stop fail2ban >/dev/null 2>&1 || true ;;
+        openrc)  rc-service fail2ban stop >/dev/null 2>&1 || true ;;
+        *)       service fail2ban stop >/dev/null 2>&1 || true ;;
+    esac
     rm -f "$JAIL_LOCAL"
     case "$PKG_MGR" in
         apt) DEBIAN_FRONTEND=noninteractive apt-get remove -y -qq fail2ban >/dev/null 2>&1 || true ;;

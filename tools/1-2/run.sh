@@ -1,4 +1,5 @@
 #!/bin/bash
+# 更新日志 [2026-12-17 13:00:26 北京时间]: 校验dd兜底模式mkswap/swapon返回值防假成功、修复swapoff失败时误删正在使用的swapfile问题
 MOD_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TOOLS_DIR="$(cd "$MOD_DIR/.." && pwd)"
 export TOOLS_DIR
@@ -66,21 +67,28 @@ add_swap() {
     fi
 
     info "正在划分$(fmt_mb "$swap_mb")硬盘空间作为突发内存，请稍候..."
+    local swap_ok=0
     if command -v fallocate >/dev/null 2>&1 && fallocate -l "${swap_mb}M" "$SWAP_FILE" 2>/dev/null; then
         chmod 600 "$SWAP_FILE"
-        if ! mkswap "$SWAP_FILE" >/dev/null 2>&1 || ! swapon "$SWAP_FILE" 2>/dev/null; then
+        if mkswap "$SWAP_FILE" >/dev/null 2>&1 && swapon "$SWAP_FILE" 2>/dev/null; then
+            swap_ok=1
+        else
             info "快速创建模式不兼容，正在自动改用通用方式写入（请耐心等待几秒）..."
             rm -f "$SWAP_FILE"
-            dd if=/dev/zero of="$SWAP_FILE" bs=1M count="$swap_mb" >/dev/null 2>&1
-            chmod 600 "$SWAP_FILE"
-            mkswap "$SWAP_FILE" >/dev/null 2>&1
-            swapon "$SWAP_FILE" >/dev/null 2>&1
         fi
-    else
-        dd if=/dev/zero of="$SWAP_FILE" bs=1M count="$swap_mb" >/dev/null 2>&1
-        chmod 600 "$SWAP_FILE"
-        mkswap "$SWAP_FILE" >/dev/null 2>&1
-        swapon "$SWAP_FILE" >/dev/null 2>&1
+    fi
+    if [ "$swap_ok" -eq 0 ]; then
+        if dd if=/dev/zero of="$SWAP_FILE" bs=1M count="$swap_mb" >/dev/null 2>&1 \
+            && chmod 600 "$SWAP_FILE" \
+            && mkswap "$SWAP_FILE" >/dev/null 2>&1 \
+            && swapon "$SWAP_FILE" 2>/dev/null; then
+            swap_ok=1
+        fi
+    fi
+    if [ "$swap_ok" -eq 0 ]; then
+        rm -f "$SWAP_FILE"
+        err "突发内存开启失败！可能是当前虚拟化(如OpenVZ/LXC)或文件系统(如Btrfs)不支持Swapfile。"
+        return 1
     fi
 
     sed -i "\|^${SWAP_FILE}[[:space:]]|d" /etc/fstab
@@ -114,7 +122,12 @@ del_swap() {
     fi
 
     info "正在安全释放并关闭突发内存，请稍候..."
-    swapoff "$target" 2>/dev/null || true
+    if swapon --show=NAME --noheadings 2>/dev/null | grep -qx "$target"; then
+        if ! swapoff "$target" 2>/dev/null; then
+            err "关闭突发内存失败！可能是当前剩余物理内存不足以承接突发内存中的数据，请先释放部分内存后再试。"
+            return 1
+        fi
+    fi
     rm -f "$target"
     sed -i "\|^${target}[[:space:]]|d" /etc/fstab
     [ "$target" = "$SWAP_FILE" ] && rm -f /etc/sysctl.d/99-kos-swap.conf

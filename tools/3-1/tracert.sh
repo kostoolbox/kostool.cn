@@ -1,4 +1,5 @@
 #!/bin/bash
+# 更新日志 [2026-12-17 13:00:26 北京时间]: 增加ip-api.com限频重试与明确提示、检测traceroute是否支持-T兼容Alpine、输出总耗时移除死代码
 ip_info="$(curl -s --connect-timeout 3 -m 6 "http://ip-api.com/json/?fields=countryCode,regionName" 2>/dev/null)"
 if echo "$ip_info" | grep -q '"countryCode":"CN"'; then
 	if ! echo "$ip_info" | grep -qiE 'Hong Kong|Macao|Taiwan|HK'; then
@@ -46,6 +47,17 @@ detect_border_route() {
 		"http://ip-api.com/batch?fields=query,countryCode,as" \
 		-H "Content-Type: application/json" \
 		-d "$json_arr" 2>/dev/null)
+	if [ -z "$batch_resp" ] || ! echo "$batch_resp" | grep -q '"query"'; then
+		sleep 2
+		batch_resp=$(curl -s --connect-timeout 3 -m 6 -X POST \
+			"http://ip-api.com/batch?fields=query,countryCode,as" \
+			-H "Content-Type: application/json" \
+			-d "$json_arr" 2>/dev/null)
+	fi
+	if [ -z "$batch_resp" ] || ! echo "$batch_resp" | grep -q '"query"'; then
+		echo -e "\033[1;30m接口限频或超时\033[0m"
+		return
+	fi
 
 	local parsed
 	parsed=$(echo "$batch_resp" | sed 's/},{/}\n{/g' | awk '
@@ -179,10 +191,12 @@ for i in {0..8}; do
 	traceroute $TR_OPT "${iplise[i]}" > "$TMP_LOG" 2>/dev/null
 	tail -n +2 "$TMP_LOG" > "${TMP_LOG}.body" 2>/dev/null
 	result="$(detect_border_route "${TMP_LOG}.body" "${iplise[i]}")"
-	if [ "$(id -u)" -eq 0 ] && ! echo "$result" | grep -qE "电信|联通|移动|教育网|科技网"; then
-		traceroute -T -p 80 -n -m 22 -w 1 -q 1 "${iplise[i]}" > "$TMP_LOG" 2>/dev/null
-		tail -n +2 "$TMP_LOG" > "${TMP_LOG}.body" 2>/dev/null
-		result="$(detect_border_route "${TMP_LOG}.body" "${iplise[i]}")"
+	if [ "$(id -u)" -eq 0 ] && ! echo "$result" | grep -qE "电信|联通|移动|教育网|科技网|接口限频"; then
+		if traceroute --help 2>&1 | grep -q -- "-T"; then
+			traceroute -T -p 80 -n -m 22 -w 1 -q 1 "${iplise[i]}" > "$TMP_LOG" 2>/dev/null
+			tail -n +2 "$TMP_LOG" > "${TMP_LOG}.body" 2>/dev/null
+			result="$(detect_border_route "${TMP_LOG}.body" "${iplise[i]}")"
+		fi
 	fi
 	printf "%s  %-17s 回程线路：%b\n\n" "${iplocal[i]}" "[${iplise[i]}]" "$result"
 done
@@ -190,4 +204,5 @@ done
 end_seconds=$(date +%s)
 times=$((end_seconds-start_seconds))
 echo -e "──────────────────────────────────────────────────────────"
+echo -e "\033[1;32m[Info] 本次三网回程检测完成，总耗时：${times}秒\033[0m"
 echo -e "\033[1;32m[Info] 测试完成，用时 ${times} 秒。结果仅供参考\033[0m\n"

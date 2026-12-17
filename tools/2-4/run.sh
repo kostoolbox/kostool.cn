@@ -1,4 +1,5 @@
 #!/bin/bash
+# 更新日志 [2026-12-17 13:00:26 北京时间]: 修复关闭端口段绕过SSH防自锁保护、校验fw_open_port/fw_close_port返回值防假成功、修复UFW IPv6规则展示错位与iptables截断/IPv6缺失、增强Docker端口检测
 MOD_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TOOLS_DIR="$(cd "$MOD_DIR/.." && pwd)"
 export TOOLS_DIR
@@ -17,12 +18,14 @@ show_fw_rules() {
                 info "当前防火墙已开启，但还没有添加任何自定义端口规则。"
             else
                 info "已配置的端口与访问规则："
-                while read -r to action from; do
-                    [ -z "$to" ] && continue
+                while IFS= read -r row; do
+                    [ -z "$row" ] && continue
+                    local to action from
+                    read -r to action from <<< "$(echo "$row" | sed -E 's/[[:space:]]+\(v6\)/\(v6\)/g')"
                     case "$action" in
                         ALLOW*) info "  【放行】目标端口/规则：${to}（来源：${from:-任意IP}）" ;;
                         DENY*|REJECT*) info "  【拦截】目标端口/规则：${to}（来源：${from:-任意IP}）" ;;
-                        *) info "  【规则】${to} ${action} ${from}" ;;
+                        *) info "  【规则】${row}" ;;
                     esac
                 done <<< "$rules"
             fi
@@ -59,12 +62,29 @@ show_fw_rules() {
                 elif [ "$target" = "DROP" ] || [ "$target" = "REJECT" ]; then
                     if [ "$src" != "0.0.0.0/0" ]; then
                         info "  【封禁】来源IP：${src}"
+                        found=1
                     elif [ -n "$dport" ]; then
                         info "  【关闭】${prot}协议 端口：${dport}"
+                        found=1
                     fi
-                    found=1
                 fi
-            done < <(iptables -L INPUT -n 2>/dev/null | head -n 45)
+            done < <(iptables -L INPUT -n 2>/dev/null)
+            if command -v ip6tables >/dev/null 2>&1; then
+                while read -r target prot src dst rest; do
+                    [ "$target" = "Chain" ] || [ "$target" = "target" ] || [ -z "$target" ] && continue
+                    local dport
+                    dport=$(echo "$rest" | grep -oE 'dpt:[0-9]+|dpts:[0-9]+:[0-9]+' | sed 's/dpt://;s/dpts://')
+                    if [ "$target" = "DROP" ] || [ "$target" = "REJECT" ]; then
+                        if [ "$src" != "::/0" ]; then
+                            info "  【封禁IPv6】来源IP：${src}"
+                            found=1
+                        elif [ -n "$dport" ]; then
+                            info "  【关闭IPv6】${prot}协议 端口：${dport}"
+                            found=1
+                        fi
+                    fi
+                done < <(ip6tables -L INPUT -n 2>/dev/null)
+            fi
             [ "$found" -eq 0 ] && info "当前没有额外添加的端口放行或IP封禁规则。"
             ;;
         nftables)
@@ -102,7 +122,8 @@ is_valid_port_spec() {
 check_docker_port_warn() {
     local port="$1"
     [[ "$port" == *:* ]] && return 0
-    if command -v ss >/dev/null 2>&1 && ss -tulpn 2>/dev/null | grep -E ":${port}[[:space:]]" | grep -q "docker-proxy"; then
+    if { command -v ss >/dev/null 2>&1 && ss -tulpn 2>/dev/null | grep -E ":${port}[[:space:]]" | grep -q "docker-proxy"; } \
+        || { command -v iptables >/dev/null 2>&1 && iptables -t nat -L DOCKER -n 2>/dev/null | grep -qE "dpt:${port}( |$)"; }; then
         warn "检测到端口${port}由Docker容器映射监听！Docker流量会绕过系统防火墙，如需彻底屏蔽外网请把容器端口映射改为 127.0.0.1:${port}:容器端口。"
     fi
 }
@@ -122,12 +143,19 @@ open_port_ui() {
         *) err "协议类型不对，仅支持 tcp、udp 或 both！"; return 1 ;;
     esac
     if [ "$proto" = "both" ]; then
-        fw_open_port "$p" tcp
-        fw_open_port "$p" udp
-        ok "已在$(fw_name_cn)放行端口${p}（TCP和UDP全部放行，重启依然生效）。"
+        if fw_open_port "$p" tcp && fw_open_port "$p" udp; then
+            ok "已在$(fw_name_cn)放行端口${p}（TCP和UDP全部放行，重启依然生效）。"
+        else
+            err "放行端口${p}失败，请检查防火墙状态。"
+            return 1
+        fi
     else
-        fw_open_port "$p" "$proto"
-        ok "已在$(fw_name_cn)放行端口${p}（${proto}协议，重启依然生效）。"
+        if fw_open_port "$p" "$proto"; then
+            ok "已在$(fw_name_cn)放行端口${p}（${proto}协议，重启依然生效）。"
+        else
+            err "放行端口${p}失败，请检查防火墙状态。"
+            return 1
+        fi
     fi
 }
 
@@ -140,8 +168,9 @@ close_port_ui() {
         err "端口格式不对，请填写1-65535之间的纯数字或起止端口如10000:10100！"
         return 1
     fi
-    if [ "$p" = "$ssh_port" ]; then
-        warn "高危提醒：端口${p}正是你现在登录服务器用的SSH端口！关掉后你可能会立刻断开连不上！"
+    local p_start="${p%%:*}" p_end="${p##*:}"
+    if [ "$ssh_port" -ge "$p_start" ] && [ "$ssh_port" -le "$p_end" ]; then
+        warn "高危提醒：端口范围${p}包含你现在登录服务器用的SSH端口(${ssh_port})！关掉后你可能会立刻断开连不上！"
         ask ack "确定还要强行关闭吗？请输入大写YES确认，其他任意键取消: "
         [ "$ack" != "YES" ] && { info "已取消操作，保护当前SSH端口。"; return 0; }
     fi
@@ -152,12 +181,19 @@ close_port_ui() {
         *) err "协议类型不对，仅支持 tcp、udp 或 both！"; return 1 ;;
     esac
     if [ "$proto" = "both" ]; then
-        fw_close_port "$p" tcp
-        fw_close_port "$p" udp
-        ok "已在$(fw_name_cn)关闭端口${p}（TCP和UDP，重启依然生效）。"
+        if fw_close_port "$p" tcp && fw_close_port "$p" udp; then
+            ok "已在$(fw_name_cn)关闭端口${p}（TCP和UDP，重启依然生效）。"
+        else
+            err "关闭端口${p}失败，请检查防火墙状态。"
+            return 1
+        fi
     else
-        fw_close_port "$p" "$proto"
-        ok "已在$(fw_name_cn)关闭端口${p}（${proto}协议，重启依然生效）。"
+        if fw_close_port "$p" "$proto"; then
+            ok "已在$(fw_name_cn)关闭端口${p}（${proto}协议，重启依然生效）。"
+        else
+            err "关闭端口${p}失败，请检查防火墙状态。"
+            return 1
+        fi
     fi
     check_docker_port_warn "$p"
 }
