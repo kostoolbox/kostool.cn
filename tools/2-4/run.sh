@@ -1,5 +1,6 @@
 #!/bin/bash
 # 更新日志 [2026-12-17 13:00:26 北京时间]: 修复关闭端口段绕过SSH防自锁保护、校验fw_open_port/fw_close_port返回值防假成功、修复UFW IPv6规则展示错位与iptables截断/IPv6缺失、增强Docker端口检测
+# 更新日志 [2026-12-17 13:11:20 北京时间]: show_fw_rules新增Docker(DOCKER-USER链)持久化规则展示、更新Docker端口关闭提示明确说明已同步写入DOCKER-USER链拦截外网且不影响本机反代
 MOD_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TOOLS_DIR="$(cd "$MOD_DIR/.." && pwd)"
 export TOOLS_DIR
@@ -108,6 +109,18 @@ show_fw_rules() {
             tip "如果装完面板或网站还是打不开，请去云厂商网页后台的【安全组/防火墙】里放行对应端口。"
             ;;
     esac
+    if [ -s "$KOS_FW_DOCKER_FILE" ]; then
+        info "【Docker联动规则（DOCKER-USER链，重启自动恢复）】"
+        local d_act d_a1 d_a2
+        while read -r d_act d_a1 d_a2; do
+            [ -z "$d_act" ] && continue
+            case "$d_act" in
+                PORT_DROP) info "  【Docker外网拦截】${d_a1}协议 宿主机端口：${d_a2}（本机反代照常可用）" ;;
+                IP_DROP)   info "  【Docker拉黑IP】来源IP：${d_a1}" ;;
+                IP_ALLOW)  info "  【Docker白名单IP】来源IP：${d_a1}" ;;
+            esac
+        done < "$KOS_FW_DOCKER_FILE"
+    fi
     line
 }
 
@@ -124,7 +137,11 @@ check_docker_port_warn() {
     [[ "$port" == *:* ]] && return 0
     if { command -v ss >/dev/null 2>&1 && ss -tulpn 2>/dev/null | grep -E ":${port}[[:space:]]" | grep -q "docker-proxy"; } \
         || { command -v iptables >/dev/null 2>&1 && iptables -t nat -L DOCKER -n 2>/dev/null | grep -qE "dpt:${port}( |$)"; }; then
-        warn "检测到端口${port}由Docker容器映射监听！Docker流量会绕过系统防火墙，如需彻底屏蔽外网请把容器端口映射改为 127.0.0.1:${port}:容器端口。"
+        if _fw_has_docker_user; then
+            ok "检测到端口${port}由Docker容器映射监听，已同步写入DOCKER-USER链拦截外网直连（不影响本机127.0.0.1反代与容器外网访问）。"
+        else
+            warn "检测到端口${port}由Docker容器映射监听，但系统未找到DOCKER-USER链；如需彻底屏蔽外网，请把容器端口映射改为 127.0.0.1:${port}:容器端口。"
+        fi
     fi
 }
 
