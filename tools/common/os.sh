@@ -4,6 +4,7 @@
 # 支持: Debian / Ubuntu / CentOS / Rocky / Alma / Alpine
 # ==============================================================================
 # 更新日志 [2026-12-17 13:00:26 北京时间]: ask提示改输出至stderr防污染命令替换、修复ufw非root探测、分层修复iptables/nftables恢复优先级与systemd启动时序、修正FW_TYPE=none返回码与get_ssh_port优先级、强化IPv6校验并新增fw_unallow_ip/is_ipv4_in_cidr
+# 更新日志 [2026-12-17 13:11:20 北京时间]: 新增Docker(DOCKER-USER链)全兼容拦截与持久化(含conntrack --ctstate DNAT精准匹配原宿主机端口、不误伤本机反代与容器出站)、适配ufw/firewalld/iptables/nftables与Docker共存、修复运行时白名单被后续DROP规则压在底下的优先级一致问题
 
 if [ -n "${KOS_OS_LIB_LOADED:-}" ]; then
     return 0 2>/dev/null || exit 0
@@ -197,6 +198,7 @@ svc_enable() {
 KOS_FW_DIR="/etc/kos-next"
 KOS_FW_IPT_FILE="$KOS_FW_DIR/fw_iptables.list"
 KOS_FW_NFT_FILE="$KOS_FW_DIR/fw_nftables.list"
+KOS_FW_DOCKER_FILE="$KOS_FW_DIR/fw_docker.list"
 KOS_FW_RESTORE="$KOS_FW_DIR/restore-fw.sh"
 
 _is_ipv6_addr() {
@@ -227,6 +229,7 @@ _fw_install_boot_hook() {
 KOS_FW_DIR="/etc/kos-next"
 IPT_FILE="$KOS_FW_DIR/fw_iptables.list"
 NFT_FILE="$KOS_FW_DIR/fw_nftables.list"
+DOCKER_FILE="$KOS_FW_DIR/fw_docker.list"
 
 if [ -s "$IPT_FILE" ] && command -v iptables >/dev/null 2>&1; then
     IPT=$(command -v iptables)
@@ -298,6 +301,47 @@ if [ -s "$NFT_FILE" ] && command -v nft >/dev/null 2>&1; then
             fi
         done < "$NFT_FILE"
     done
+fi
+if [ -s "$DOCKER_FILE" ] && command -v iptables >/dev/null 2>&1; then
+    IPT=$(command -v iptables)
+    IP6T=$(command -v ip6tables 2>/dev/null || true)
+    HAS_DU4=0
+    HAS_DU6=0
+    "$IPT" -L DOCKER-USER -n >/dev/null 2>&1 && HAS_DU4=1
+    [ -n "$IP6T" ] && "$IP6T" -L DOCKER-USER -n >/dev/null 2>&1 && HAS_DU6=1
+    if [ "$HAS_DU4" -eq 1 ] || [ "$HAS_DU6" -eq 1 ]; then
+        # 头插法分层恢复：先PORT_DROP，再IP_DROP，最后IP_ALLOW(-j RETURN)，保证白名单位于DOCKER-USER最顶部
+        for pass in PORT_DROP IP_DROP IP_ALLOW; do
+            while read -r action a1 a2; do
+                [ -z "$action" ] && continue
+                [ "$action" != "$pass" ] && continue
+                case "$action" in
+                    PORT_DROP)
+                        if [ "$HAS_DU4" -eq 1 ]; then
+                            "$IPT" -C DOCKER-USER -p "$a1" -m conntrack --ctstate DNAT --ctorigdstport "$a2" -j DROP 2>/dev/null                                 || "$IPT" -I DOCKER-USER -p "$a1" -m conntrack --ctstate DNAT --ctorigdstport "$a2" -j DROP 2>/dev/null
+                        fi
+                        if [ "$HAS_DU6" -eq 1 ]; then
+                            "$IP6T" -C DOCKER-USER -p "$a1" -m conntrack --ctstate DNAT --ctorigdstport "$a2" -j DROP 2>/dev/null                                 || "$IP6T" -I DOCKER-USER -p "$a1" -m conntrack --ctstate DNAT --ctorigdstport "$a2" -j DROP 2>/dev/null
+                        fi
+                        ;;
+                    IP_DROP)
+                        if [[ "$a1" == *:* ]]; then
+                            [ "$HAS_DU6" -eq 1 ] && { "$IP6T" -C DOCKER-USER -s "$a1" -j DROP 2>/dev/null || "$IP6T" -I DOCKER-USER -s "$a1" -j DROP 2>/dev/null; }
+                        else
+                            [ "$HAS_DU4" -eq 1 ] && { "$IPT" -C DOCKER-USER -s "$a1" -j DROP 2>/dev/null || "$IPT" -I DOCKER-USER -s "$a1" -j DROP 2>/dev/null; }
+                        fi
+                        ;;
+                    IP_ALLOW)
+                        if [[ "$a1" == *:* ]]; then
+                            [ "$HAS_DU6" -eq 1 ] && { "$IP6T" -C DOCKER-USER -s "$a1" -j RETURN 2>/dev/null || "$IP6T" -I DOCKER-USER -s "$a1" -j RETURN 2>/dev/null; }
+                        else
+                            [ "$HAS_DU4" -eq 1 ] && { "$IPT" -C DOCKER-USER -s "$a1" -j RETURN 2>/dev/null || "$IPT" -I DOCKER-USER -s "$a1" -j RETURN 2>/dev/null; }
+                        fi
+                        ;;
+                esac
+            done < "$DOCKER_FILE"
+        done
+    fi
 fi
 EOF
     chmod 755 "$KOS_FW_RESTORE"
@@ -376,6 +420,176 @@ _fw_apply_nft() {
     done
 }
 
+_fw_has_docker_user() {
+    command -v iptables >/dev/null 2>&1 && iptables -L DOCKER-USER -n >/dev/null 2>&1
+}
+
+_fw_has_docker_user6() {
+    command -v ip6tables >/dev/null 2>&1 && ip6tables -L DOCKER-USER -n >/dev/null 2>&1
+}
+
+# 将已记录的白名单IP重新置顶，确保运行时优先级与重启恢复一致（IP_ALLOW > IP_DROP > PORT_DROP）
+_fw_reprioritize_whitelist_ipt() {
+    [ -s "$KOS_FW_IPT_FILE" ] || return 0
+    local action a1 _rest cmd
+    while read -r action a1 _rest; do
+        [ "$action" != "IP_ALLOW" ] || [ -z "$a1" ] && continue
+        cmd="iptables"
+        if _is_ipv6_addr "$a1"; then
+            command -v ip6tables >/dev/null 2>&1 || continue
+            cmd="ip6tables"
+        fi
+        while "$cmd" -C INPUT -s "$a1" -j ACCEPT 2>/dev/null; do
+            "$cmd" -D INPUT -s "$a1" -j ACCEPT 2>/dev/null || break
+        done
+        "$cmd" -I INPUT -s "$a1" -j ACCEPT 2>/dev/null || true
+    done < "$KOS_FW_IPT_FILE"
+}
+
+_fw_reprioritize_whitelist_docker() {
+    [ -s "$KOS_FW_DOCKER_FILE" ] || return 0
+    local action a1 _rest cmd
+    while read -r action a1 _rest; do
+        [ "$action" != "IP_ALLOW" ] || [ -z "$a1" ] && continue
+        if _is_ipv6_addr "$a1"; then
+            _fw_has_docker_user6 || continue
+            cmd="ip6tables"
+        else
+            _fw_has_docker_user || continue
+            cmd="iptables"
+        fi
+        while "$cmd" -C DOCKER-USER -s "$a1" -j RETURN 2>/dev/null; do
+            "$cmd" -D DOCKER-USER -s "$a1" -j RETURN 2>/dev/null || break
+        done
+        "$cmd" -I DOCKER-USER -s "$a1" -j RETURN 2>/dev/null || true
+    done < "$KOS_FW_DOCKER_FILE"
+}
+
+_fw_docker_port_drop() {
+    local port="$1" proto="$2"
+    local applied=0
+    if _fw_has_docker_user; then
+        if ! iptables -C DOCKER-USER -p "$proto" -m conntrack --ctstate DNAT --ctorigdstport "$port" -j DROP 2>/dev/null; then
+            iptables -I DOCKER-USER -p "$proto" -m conntrack --ctstate DNAT --ctorigdstport "$port" -j DROP 2>/dev/null && applied=1
+        else
+            applied=1
+        fi
+    fi
+    if _fw_has_docker_user6; then
+        if ! ip6tables -C DOCKER-USER -p "$proto" -m conntrack --ctstate DNAT --ctorigdstport "$port" -j DROP 2>/dev/null; then
+            ip6tables -I DOCKER-USER -p "$proto" -m conntrack --ctstate DNAT --ctorigdstport "$port" -j DROP 2>/dev/null && applied=1
+        else
+            applied=1
+        fi
+    fi
+    if [ "$applied" -eq 1 ]; then
+        _fw_record_add "$KOS_FW_DOCKER_FILE" "PORT_DROP ${proto} ${port}"
+        _fw_reprioritize_whitelist_docker
+        _fw_install_boot_hook
+    fi
+}
+
+_fw_docker_port_open() {
+    local port="$1" proto="$2"
+    local touched=0
+    if _fw_has_docker_user; then
+        while iptables -C DOCKER-USER -p "$proto" -m conntrack --ctstate DNAT --ctorigdstport "$port" -j DROP 2>/dev/null; do
+            iptables -D DOCKER-USER -p "$proto" -m conntrack --ctstate DNAT --ctorigdstport "$port" -j DROP 2>/dev/null || break
+            touched=1
+        done
+    fi
+    if _fw_has_docker_user6; then
+        while ip6tables -C DOCKER-USER -p "$proto" -m conntrack --ctstate DNAT --ctorigdstport "$port" -j DROP 2>/dev/null; do
+            ip6tables -D DOCKER-USER -p "$proto" -m conntrack --ctstate DNAT --ctorigdstport "$port" -j DROP 2>/dev/null || break
+            touched=1
+        done
+    fi
+    if [ -f "$KOS_FW_DOCKER_FILE" ] && grep -qxF "PORT_DROP ${proto} ${port}" "$KOS_FW_DOCKER_FILE" 2>/dev/null; then
+        _fw_record_del "$KOS_FW_DOCKER_FILE" "PORT_DROP ${proto} ${port}"
+        touched=1
+    fi
+    [ "$touched" -eq 1 ] && _fw_install_boot_hook
+    return 0
+}
+
+_fw_docker_ip_drop() {
+    local ip="$1" cmd=""
+    if _is_ipv6_addr "$ip"; then
+        _fw_has_docker_user6 || return 0
+        cmd="ip6tables"
+    else
+        _fw_has_docker_user || return 0
+        cmd="iptables"
+    fi
+    while "$cmd" -C DOCKER-USER -s "$ip" -j RETURN 2>/dev/null; do
+        "$cmd" -D DOCKER-USER -s "$ip" -j RETURN 2>/dev/null || break
+    done
+    if ! "$cmd" -C DOCKER-USER -s "$ip" -j DROP 2>/dev/null; then
+        "$cmd" -I DOCKER-USER -s "$ip" -j DROP 2>/dev/null || true
+    fi
+    _fw_record_del "$KOS_FW_DOCKER_FILE" "IP_ALLOW ${ip}"
+    _fw_record_add "$KOS_FW_DOCKER_FILE" "IP_DROP ${ip}"
+    _fw_reprioritize_whitelist_docker
+    _fw_install_boot_hook
+}
+
+_fw_docker_ip_unban() {
+    local ip="$1" cmd=""
+    if _is_ipv6_addr "$ip"; then
+        _fw_has_docker_user6 && cmd="ip6tables"
+    else
+        _fw_has_docker_user && cmd="iptables"
+    fi
+    if [ -n "$cmd" ]; then
+        while "$cmd" -C DOCKER-USER -s "$ip" -j DROP 2>/dev/null; do
+            "$cmd" -D DOCKER-USER -s "$ip" -j DROP 2>/dev/null || break
+        done
+    fi
+    if [ -f "$KOS_FW_DOCKER_FILE" ] && grep -qxF "IP_DROP ${ip}" "$KOS_FW_DOCKER_FILE" 2>/dev/null; then
+        _fw_record_del "$KOS_FW_DOCKER_FILE" "IP_DROP ${ip}"
+        _fw_install_boot_hook
+    fi
+}
+
+_fw_docker_ip_allow() {
+    local ip="$1" cmd=""
+    if _is_ipv6_addr "$ip"; then
+        _fw_has_docker_user6 || return 0
+        cmd="ip6tables"
+    else
+        _fw_has_docker_user || return 0
+        cmd="iptables"
+    fi
+    while "$cmd" -C DOCKER-USER -s "$ip" -j DROP 2>/dev/null; do
+        "$cmd" -D DOCKER-USER -s "$ip" -j DROP 2>/dev/null || break
+    done
+    while "$cmd" -C DOCKER-USER -s "$ip" -j RETURN 2>/dev/null; do
+        "$cmd" -D DOCKER-USER -s "$ip" -j RETURN 2>/dev/null || break
+    done
+    "$cmd" -I DOCKER-USER -s "$ip" -j RETURN 2>/dev/null || true
+    _fw_record_del "$KOS_FW_DOCKER_FILE" "IP_DROP ${ip}"
+    _fw_record_add "$KOS_FW_DOCKER_FILE" "IP_ALLOW ${ip}"
+    _fw_install_boot_hook
+}
+
+_fw_docker_ip_unallow() {
+    local ip="$1" cmd=""
+    if _is_ipv6_addr "$ip"; then
+        _fw_has_docker_user6 && cmd="ip6tables"
+    else
+        _fw_has_docker_user && cmd="iptables"
+    fi
+    if [ -n "$cmd" ]; then
+        while "$cmd" -C DOCKER-USER -s "$ip" -j RETURN 2>/dev/null; do
+            "$cmd" -D DOCKER-USER -s "$ip" -j RETURN 2>/dev/null || break
+        done
+    fi
+    if [ -f "$KOS_FW_DOCKER_FILE" ] && grep -qxF "IP_ALLOW ${ip}" "$KOS_FW_DOCKER_FILE" 2>/dev/null; then
+        _fw_record_del "$KOS_FW_DOCKER_FILE" "IP_ALLOW ${ip}"
+        _fw_install_boot_hook
+    fi
+}
+
 fw_open_port() {
     local port="$1"
     local proto="${2:-tcp}"
@@ -428,6 +642,7 @@ fw_open_port() {
             return 1
             ;;
     esac
+    _fw_docker_port_open "$port" "$proto"
 }
 
 fw_close_port() {
@@ -475,6 +690,7 @@ fw_close_port() {
                     fi
                 fi
                 _fw_record_add "$KOS_FW_IPT_FILE" "PORT_DROP ${proto} ${port}"
+                _fw_reprioritize_whitelist_ipt
             fi
             _fw_install_boot_hook
             ;;
@@ -489,6 +705,7 @@ fw_close_port() {
             return 1
             ;;
     esac
+    _fw_docker_port_drop "$port" "$proto"
 }
 
 fw_ban_ip() {
@@ -519,12 +736,13 @@ fw_ban_ip() {
             fi
             _fw_record_del "$KOS_FW_IPT_FILE" "IP_ALLOW ${ip}"
             _fw_record_add "$KOS_FW_IPT_FILE" "IP_DROP ${ip}"
+            _fw_reprioritize_whitelist_ipt
             _fw_install_boot_hook
             ;;
         nftables)
             _fw_record_del "$KOS_FW_NFT_FILE" "IP_ALLOW ${ip}"
             _fw_record_add "$KOS_FW_NFT_FILE" "IP_DROP ${ip}"
-            _fw_apply_nft
+            _fw_apply_nft || return 1
             _fw_install_boot_hook
             ;;
         *)
@@ -532,6 +750,7 @@ fw_ban_ip() {
             return 1
             ;;
     esac
+    _fw_docker_ip_drop "$ip"
 }
 
 fw_unban_ip() {
@@ -560,13 +779,14 @@ fw_unban_ip() {
             ;;
         nftables)
             _fw_record_del "$KOS_FW_NFT_FILE" "IP_DROP ${ip}"
-            _fw_apply_nft
+            _fw_apply_nft || return 1
             _fw_install_boot_hook
             ;;
         *)
             return 1
             ;;
     esac
+    _fw_docker_ip_unban "$ip"
 }
 
 fw_allow_ip() {
@@ -602,7 +822,7 @@ fw_allow_ip() {
         nftables)
             _fw_record_del "$KOS_FW_NFT_FILE" "IP_DROP ${ip}"
             _fw_record_add "$KOS_FW_NFT_FILE" "IP_ALLOW ${ip}"
-            _fw_apply_nft
+            _fw_apply_nft || return 1
             _fw_install_boot_hook
             ;;
         *)
@@ -610,6 +830,7 @@ fw_allow_ip() {
             return 1
             ;;
     esac
+    _fw_docker_ip_allow "$ip"
 }
 
 fw_unallow_ip() {
@@ -646,6 +867,7 @@ fw_unallow_ip() {
             return 1
             ;;
     esac
+    _fw_docker_ip_unallow "$ip"
 }
 
 # -------------------- SSH与网络辅助 --------------------
