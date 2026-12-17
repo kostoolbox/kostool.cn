@@ -67,6 +67,22 @@ show_fw_rules() {
             done < <(iptables -L INPUT -n 2>/dev/null | head -n 45)
             [ "$found" -eq 0 ] && info "当前没有额外添加的端口放行或IP封禁规则。"
             ;;
+        nftables)
+            if [ -s "$KOS_FW_NFT_FILE" ]; then
+                info "KOS已配置的持久化规则："
+                while read -r action a1 a2; do
+                    [ -z "$action" ] && continue
+                    case "$action" in
+                        PORT_ALLOW) info "  【放行】${a1}协议 端口：${a2}" ;;
+                        PORT_DROP)  info "  【关闭】${a1}协议 端口：${a2}" ;;
+                        IP_DROP)    info "  【封禁】来源IP：${a1}" ;;
+                        IP_ALLOW)   info "  【白名单】来源IP：${a1}" ;;
+                    esac
+                done < "$KOS_FW_NFT_FILE"
+            else
+                info "当前没有额外添加的端口放行或IP封禁规则。"
+            fi
+            ;;
         *)
             warn "未检测到已开启的本机防火墙，当前服务器所有端口默认均未受本机防火墙拦截。"
             tip "如果装完面板或网站还是打不开，请去云厂商网页后台的【安全组/防火墙】里放行对应端口。"
@@ -75,23 +91,43 @@ show_fw_rules() {
     line
 }
 
+is_valid_port_spec() {
+    local spec="$1"
+    [[ "$spec" =~ ^[0-9]+(:[0-9]+)?$ ]] || return 1
+    local p1="${spec%%:*}"
+    local p2="${spec##*:}"
+    [ "$p1" -ge 1 ] && [ "$p1" -le 65535 ] && [ "$p2" -ge 1 ] && [ "$p2" -le 65535 ] && [ "$p1" -le "$p2" ]
+}
+
+check_docker_port_warn() {
+    local port="$1"
+    [[ "$port" == *:* ]] && return 0
+    if command -v ss >/dev/null 2>&1 && ss -tulpn 2>/dev/null | grep -E ":${port}[[:space:]]" | grep -q "docker-proxy"; then
+        warn "检测到端口${port}由Docker容器映射监听！Docker流量会绕过系统防火墙，如需彻底屏蔽外网请把容器端口映射改为 127.0.0.1:${port}:容器端口。"
+    fi
+}
+
 open_port_ui() {
     tip "放行单个端口直接填数字(如8080)，放行一段连续端口用冒号隔开(如10000:10100)。"
     ask p "请输入要放行的端口号(直接回车取消): "
     [ -z "$p" ] && return 0
-    if ! [[ "$p" =~ ^[0-9]+(:[0-9]+)?$ ]]; then
-        err "端口格式不对，请填写纯数字或 起止端口如10000:10100！"
+    if ! is_valid_port_spec "$p"; then
+        err "端口格式不对，请填写1-65535之间的纯数字或起止端口如10000:10100！"
         return 1
     fi
     ask proto "请选择协议类型(直接回车默认tcp，也可以填udp或both代表全放行): "
     proto="${proto:-tcp}"
+    case "$proto" in
+        tcp|udp|both) ;;
+        *) err "协议类型不对，仅支持 tcp、udp 或 both！"; return 1 ;;
+    esac
     if [ "$proto" = "both" ]; then
         fw_open_port "$p" tcp
         fw_open_port "$p" udp
-        ok "已在$(fw_name_cn)放行端口${p}（TCP和UDP全部放行）。"
+        ok "已在$(fw_name_cn)放行端口${p}（TCP和UDP全部放行，重启依然生效）。"
     else
         fw_open_port "$p" "$proto"
-        ok "已在$(fw_name_cn)放行端口${p}（${proto}协议）。"
+        ok "已在$(fw_name_cn)放行端口${p}（${proto}协议，重启依然生效）。"
     fi
 }
 
@@ -100,6 +136,10 @@ close_port_ui() {
     ssh_port=$(get_ssh_port)
     ask p "请输入要关闭的端口号(单端口如8080，或端口段如10000:10100，直接回车取消): "
     [ -z "$p" ] && return 0
+    if ! is_valid_port_spec "$p"; then
+        err "端口格式不对，请填写1-65535之间的纯数字或起止端口如10000:10100！"
+        return 1
+    fi
     if [ "$p" = "$ssh_port" ]; then
         warn "高危提醒：端口${p}正是你现在登录服务器用的SSH端口！关掉后你可能会立刻断开连不上！"
         ask ack "确定还要强行关闭吗？请输入大写YES确认，其他任意键取消: "
@@ -107,14 +147,19 @@ close_port_ui() {
     fi
     ask proto "请选择要关闭的协议类型(直接回车默认tcp，也可以填udp或both): "
     proto="${proto:-tcp}"
+    case "$proto" in
+        tcp|udp|both) ;;
+        *) err "协议类型不对，仅支持 tcp、udp 或 both！"; return 1 ;;
+    esac
     if [ "$proto" = "both" ]; then
         fw_close_port "$p" tcp
         fw_close_port "$p" udp
-        ok "已在$(fw_name_cn)关闭端口${p}（TCP和UDP）。"
+        ok "已在$(fw_name_cn)关闭端口${p}（TCP和UDP，重启依然生效）。"
     else
         fw_close_port "$p" "$proto"
-        ok "已在$(fw_name_cn)关闭端口${p}（${proto}协议）。"
+        ok "已在$(fw_name_cn)关闭端口${p}（${proto}协议，重启依然生效）。"
     fi
+    check_docker_port_warn "$p"
 }
 
 title "防火墙端口放行与关闭管理"
