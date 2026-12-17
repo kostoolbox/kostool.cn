@@ -14,45 +14,56 @@ touch "$BLACK_FILE" "$WHITE_FILE"
 
 my_ip=$(get_current_ssh_client_ip)
 
+_remove_list_line() {
+    local file="$1"
+    local val="$2"
+    [ -f "$file" ] || return 0
+    local tmp_f="${file}.tmp"
+    grep -vxF "$val" "$file" > "$tmp_f" 2>/dev/null || true
+    mv -f "$tmp_f" "$file"
+}
+
 ban_ip_ui() {
-    ask ip "请输入要拉黑封禁的IP地址或网段(例如 1.2.3.4 或 1.2.3.0/24，直接回车取消): "
+    ask ip "请输入要拉黑封禁的IP地址或网段(支持IPv4/IPv6，例如 1.2.3.4 或 1.2.3.0/24，直接回车取消): "
     [ -z "$ip" ] && return 0
-    if ! is_valid_ipv4_or_cidr "$ip"; then
+    if ! is_valid_ip_or_cidr "$ip"; then
         err "输入的IP地址或网段格式不对，请检查后再试！"
         return 1
     fi
-    if [ "$ip" = "127.0.0.1" ] || [ "$ip" = "$my_ip" ]; then
+    if [ "$ip" = "127.0.0.1" ] || [ "$ip" = "::1" ] || [ "$ip" = "$my_ip" ]; then
         err "防误封保护已拦截：不能拉黑本机地址或你现在登录用的IP(${my_ip})！"
         return 1
     fi
     if fw_ban_ip "$ip"; then
+        _remove_list_line "$WHITE_FILE" "$ip"
         grep -qxF "$ip" "$BLACK_FILE" || echo "$ip" >> "$BLACK_FILE"
-        ok "已通过$(fw_name_cn)成功拉黑封禁：${ip}"
+        ok "已通过$(fw_name_cn)成功拉黑封禁：${ip}（重启依然生效）"
     fi
 }
 
 unban_ip_ui() {
     ask ip "请输入要解除封禁的IP地址或网段(直接回车取消): "
     [ -z "$ip" ] && return 0
-    if ! is_valid_ipv4_or_cidr "$ip"; then
+    if ! is_valid_ip_or_cidr "$ip"; then
         err "输入的IP地址或网段格式不对！"
         return 1
     fi
     fw_unban_ip "$ip"
-    sed -i "\|^${ip}$|d" "$BLACK_FILE"
+    _remove_list_line "$BLACK_FILE" "$ip"
     ok "已解除封禁：${ip}"
 }
 
 white_ip_ui() {
-    ask ip "请输入要加入优先放行白名单的IP地址或网段(直接回车取消): "
+    ask ip "请输入要加入优先放行白名单的IP地址或网段(支持IPv4/IPv6，直接回车取消): "
     [ -z "$ip" ] && return 0
-    if ! is_valid_ipv4_or_cidr "$ip"; then
+    if ! is_valid_ip_or_cidr "$ip"; then
         err "输入的IP地址或网段格式不对！"
         return 1
     fi
     if fw_allow_ip "$ip"; then
+        _remove_list_line "$BLACK_FILE" "$ip"
         grep -qxF "$ip" "$WHITE_FILE" || echo "$ip" >> "$WHITE_FILE"
-        ok "已将${ip}加入$(fw_name_cn)优先放行白名单。"
+        ok "已将${ip}加入$(fw_name_cn)优先放行白名单（重启依然生效）。"
     fi
 }
 
