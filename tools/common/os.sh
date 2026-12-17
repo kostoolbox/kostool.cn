@@ -193,22 +193,227 @@ svc_enable() {
 }
 
 # -------------------- 统一防火墙适配 --------------------
+KOS_FW_DIR="/etc/kos-next"
+KOS_FW_IPT_FILE="$KOS_FW_DIR/fw_iptables.list"
+KOS_FW_NFT_FILE="$KOS_FW_DIR/fw_nftables.list"
+KOS_FW_RESTORE="$KOS_FW_DIR/restore-fw.sh"
+
+_is_ipv6_addr() {
+    [[ "$1" == *:* ]]
+}
+
+_fw_record_add() {
+    local file="$1"
+    local entry="$2"
+    mkdir -p "$KOS_FW_DIR"
+    touch "$file"
+    grep -qxF "$entry" "$file" 2>/dev/null || echo "$entry" >> "$file"
+}
+
+_fw_record_del() {
+    local file="$1"
+    local entry="$2"
+    [ -f "$file" ] || return 0
+    local tmp_f="${file}.tmp"
+    grep -vxF "$entry" "$file" > "$tmp_f" 2>/dev/null || true
+    mv -f "$tmp_f" "$file"
+}
+
+_fw_install_boot_hook() {
+    mkdir -p "$KOS_FW_DIR"
+    cat > "$KOS_FW_RESTORE" <<'EOF'
+#!/bin/bash
+KOS_FW_DIR="/etc/kos-next"
+IPT_FILE="$KOS_FW_DIR/fw_iptables.list"
+NFT_FILE="$KOS_FW_DIR/fw_nftables.list"
+
+if [ -s "$IPT_FILE" ] && command -v iptables >/dev/null 2>&1; then
+    IPT=$(command -v iptables)
+    IP6T=$(command -v ip6tables 2>/dev/null || true)
+    while read -r action a1 a2; do
+        [ -z "$action" ] && continue
+        case "$action" in
+            PORT_ALLOW)
+                "$IPT" -C INPUT -p "$a1" --dport "$a2" -j ACCEPT 2>/dev/null || "$IPT" -I INPUT -p "$a1" --dport "$a2" -j ACCEPT 2>/dev/null
+                [ -n "$IP6T" ] && { "$IP6T" -C INPUT -p "$a1" --dport "$a2" -j ACCEPT 2>/dev/null || "$IP6T" -I INPUT -p "$a1" --dport "$a2" -j ACCEPT 2>/dev/null; }
+                ;;
+            PORT_DROP)
+                "$IPT" -C INPUT ! -i lo -p "$a1" --dport "$a2" -j DROP 2>/dev/null || "$IPT" -I INPUT ! -i lo -p "$a1" --dport "$a2" -j DROP 2>/dev/null
+                [ -n "$IP6T" ] && { "$IP6T" -C INPUT ! -i lo -p "$a1" --dport "$a2" -j DROP 2>/dev/null || "$IP6T" -I INPUT ! -i lo -p "$a1" --dport "$a2" -j DROP 2>/dev/null; }
+                ;;
+            IP_DROP)
+                if [[ "$a1" == *:* ]]; then
+                    [ -n "$IP6T" ] && { "$IP6T" -C INPUT -s "$a1" -j DROP 2>/dev/null || "$IP6T" -I INPUT -s "$a1" -j DROP 2>/dev/null; }
+                else
+                    "$IPT" -C INPUT -s "$a1" -j DROP 2>/dev/null || "$IPT" -I INPUT -s "$a1" -j DROP 2>/dev/null
+                fi
+                ;;
+            IP_ALLOW)
+                if [[ "$a1" == *:* ]]; then
+                    [ -n "$IP6T" ] && { "$IP6T" -C INPUT -s "$a1" -j ACCEPT 2>/dev/null || "$IP6T" -I INPUT -s "$a1" -j ACCEPT 2>/dev/null; }
+                else
+                    "$IPT" -C INPUT -s "$a1" -j ACCEPT 2>/dev/null || "$IPT" -I INPUT -s "$a1" -j ACCEPT 2>/dev/null
+                fi
+                ;;
+        esac
+    done < "$IPT_FILE"
+fi
+
+if [ -s "$NFT_FILE" ] && command -v nft >/dev/null 2>&1; then
+    NFT=$(command -v nft)
+    "$NFT" add table inet kos_fw 2>/dev/null || true
+    "$NFT" add chain inet kos_fw input '{ type filter hook input priority 0; policy accept; }' 2>/dev/null || true
+    "$NFT" flush chain inet kos_fw input 2>/dev/null || true
+    while read -r action a1 a2; do
+        [ -z "$action" ] && continue
+        case "$action" in
+            PORT_ALLOW)
+                local_p="${a2/:/-}"
+                "$NFT" add rule inet kos_fw input "$a1" dport "$local_p" accept 2>/dev/null || true
+                ;;
+            PORT_DROP)
+                local_p="${a2/:/-}"
+                "$NFT" add rule inet kos_fw input iifname != "lo" "$a1" dport "$local_p" drop 2>/dev/null || true
+                ;;
+            IP_DROP)
+                if [[ "$a1" == *:* ]]; then
+                    "$NFT" add rule inet kos_fw input ip6 saddr "$a1" drop 2>/dev/null || true
+                else
+                    "$NFT" add rule inet kos_fw input ip saddr "$a1" drop 2>/dev/null || true
+                fi
+                ;;
+            IP_ALLOW)
+                if [[ "$a1" == *:* ]]; then
+                    "$NFT" add rule inet kos_fw input ip6 saddr "$a1" accept 2>/dev/null || true
+                else
+                    "$NFT" add rule inet kos_fw input ip saddr "$a1" accept 2>/dev/null || true
+                fi
+                ;;
+        esac
+    done < "$NFT_FILE"
+fi
+EOF
+    chmod 755 "$KOS_FW_RESTORE"
+
+    case "$INIT_SYS" in
+        systemd)
+            if [ ! -f /etc/systemd/system/kos-fw-restore.service ]; then
+                cat > /etc/systemd/system/kos-fw-restore.service <<EOF
+[Unit]
+Description=KOS Firewall Rules Restore
+After=network-pre.target
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+ExecStart=${KOS_FW_RESTORE}
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+                systemctl daemon-reload >/dev/null 2>&1 || true
+            fi
+            systemctl enable kos-fw-restore.service >/dev/null 2>&1 || true
+            ;;
+        openrc)
+            mkdir -p /etc/local.d
+            cat > /etc/local.d/kos-fw-restore.start <<EOF
+#!/bin/sh
+${KOS_FW_RESTORE}
+EOF
+            chmod 755 /etc/local.d/kos-fw-restore.start
+            rc-update add local default >/dev/null 2>&1 || true
+            ;;
+        *)
+            if command -v crontab >/dev/null 2>&1; then
+                (crontab -l 2>/dev/null | grep -vF "$KOS_FW_RESTORE"; echo "@reboot ${KOS_FW_RESTORE} >/dev/null 2>&1") | crontab - 2>/dev/null || true
+            fi
+            ;;
+    esac
+}
+
+_fw_apply_nft() {
+    command -v nft >/dev/null 2>&1 || return 1
+    nft add table inet kos_fw 2>/dev/null || true
+    nft add chain inet kos_fw input '{ type filter hook input priority 0; policy accept; }' 2>/dev/null || true
+    nft flush chain inet kos_fw input 2>/dev/null || true
+    [ -s "$KOS_FW_NFT_FILE" ] || return 0
+    while read -r action a1 a2; do
+        [ -z "$action" ] && continue
+        case "$action" in
+            PORT_ALLOW)
+                local np="${a2/:/-}"
+                nft add rule inet kos_fw input "$a1" dport "$np" accept 2>/dev/null || true
+                ;;
+            PORT_DROP)
+                local np="${a2/:/-}"
+                nft add rule inet kos_fw input iifname != "lo" "$a1" dport "$np" drop 2>/dev/null || true
+                ;;
+            IP_DROP)
+                if _is_ipv6_addr "$a1"; then
+                    nft add rule inet kos_fw input ip6 saddr "$a1" drop 2>/dev/null || true
+                else
+                    nft add rule inet kos_fw input ip saddr "$a1" drop 2>/dev/null || true
+                fi
+                ;;
+            IP_ALLOW)
+                if _is_ipv6_addr "$a1"; then
+                    nft add rule inet kos_fw input ip6 saddr "$a1" accept 2>/dev/null || true
+                else
+                    nft add rule inet kos_fw input ip saddr "$a1" accept 2>/dev/null || true
+                fi
+                ;;
+        esac
+    done < "$KOS_FW_NFT_FILE"
+}
+
 fw_open_port() {
     local port="$1"
     local proto="${2:-tcp}"
     case "$FW_TYPE" in
         ufw)
+            ufw delete deny "${port}/${proto}" >/dev/null 2>&1 || true
+            ufw delete reject "${port}/${proto}" >/dev/null 2>&1 || true
             ufw allow "${port}/${proto}" >/dev/null 2>&1
             ;;
         firewalld)
             local fport="${port/:/-}"
+            firewall-cmd --permanent --remove-rich-rule="rule family='ipv4' port port='${fport}' protocol='${proto}' drop" >/dev/null 2>&1 || true
+            firewall-cmd --permanent --remove-rich-rule="rule family='ipv6' port port='${fport}' protocol='${proto}' drop" >/dev/null 2>&1 || true
             firewall-cmd --permanent --add-port="${fport}/${proto}" >/dev/null 2>&1
             firewall-cmd --reload >/dev/null 2>&1
             ;;
         iptables)
+            while iptables -C INPUT ! -i lo -p "$proto" --dport "$port" -j DROP 2>/dev/null; do
+                iptables -D INPUT ! -i lo -p "$proto" --dport "$port" -j DROP 2>/dev/null || break
+            done
+            while iptables -C INPUT -p "$proto" --dport "$port" -j DROP 2>/dev/null; do
+                iptables -D INPUT -p "$proto" --dport "$port" -j DROP 2>/dev/null || break
+            done
             if ! iptables -C INPUT -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null; then
                 iptables -I INPUT -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null
             fi
+            if command -v ip6tables >/dev/null 2>&1; then
+                while ip6tables -C INPUT ! -i lo -p "$proto" --dport "$port" -j DROP 2>/dev/null; do
+                    ip6tables -D INPUT ! -i lo -p "$proto" --dport "$port" -j DROP 2>/dev/null || break
+                done
+                while ip6tables -C INPUT -p "$proto" --dport "$port" -j DROP 2>/dev/null; do
+                    ip6tables -D INPUT -p "$proto" --dport "$port" -j DROP 2>/dev/null || break
+                done
+                if ! ip6tables -C INPUT -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null; then
+                    ip6tables -I INPUT -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null
+                fi
+            fi
+            _fw_record_del "$KOS_FW_IPT_FILE" "PORT_DROP ${proto} ${port}"
+            _fw_record_add "$KOS_FW_IPT_FILE" "PORT_ALLOW ${proto} ${port}"
+            _fw_install_boot_hook
+            ;;
+        nftables)
+            _fw_record_del "$KOS_FW_NFT_FILE" "PORT_DROP ${proto} ${port}"
+            _fw_record_add "$KOS_FW_NFT_FILE" "PORT_ALLOW ${proto} ${port}"
+            _fw_apply_nft
+            _fw_install_boot_hook
             ;;
         *)
             return 0
@@ -221,15 +426,53 @@ fw_close_port() {
     local proto="${2:-tcp}"
     case "$FW_TYPE" in
         ufw)
-            ufw delete allow "${port}/${proto}" >/dev/null 2>&1
+            ufw delete allow "${port}/${proto}" >/dev/null 2>&1 || true
+            if ufw status verbose 2>/dev/null | grep -i "Default:" | grep -qi "allow (incoming)"; then
+                ufw insert 1 deny "${port}/${proto}" >/dev/null 2>&1
+            fi
             ;;
         firewalld)
             local fport="${port/:/-}"
-            firewall-cmd --permanent --remove-port="${fport}/${proto}" >/dev/null 2>&1
+            firewall-cmd --permanent --remove-port="${fport}/${proto}" >/dev/null 2>&1 || true
+            local dzone
+            dzone=$(firewall-cmd --get-default-zone 2>/dev/null || echo "")
+            if [ "$dzone" = "trusted" ]; then
+                firewall-cmd --permanent --add-rich-rule="rule family='ipv4' port port='${fport}' protocol='${proto}' drop" >/dev/null 2>&1 || true
+                firewall-cmd --permanent --add-rich-rule="rule family='ipv6' port port='${fport}' protocol='${proto}' drop" >/dev/null 2>&1 || true
+            fi
             firewall-cmd --reload >/dev/null 2>&1
             ;;
         iptables)
-            iptables -D INPUT -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null || true
+            while iptables -C INPUT -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null; do
+                iptables -D INPUT -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null || break
+            done
+            if command -v ip6tables >/dev/null 2>&1; then
+                while ip6tables -C INPUT -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null; do
+                    ip6tables -D INPUT -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null || break
+                done
+            fi
+            _fw_record_del "$KOS_FW_IPT_FILE" "PORT_ALLOW ${proto} ${port}"
+
+            local policy
+            policy=$(iptables -L INPUT -n 2>/dev/null | awk 'NR==1{print $4}' | tr -d ')')
+            if [ "$policy" = "ACCEPT" ]; then
+                if ! iptables -C INPUT ! -i lo -p "$proto" --dport "$port" -j DROP 2>/dev/null; then
+                    iptables -I INPUT ! -i lo -p "$proto" --dport "$port" -j DROP 2>/dev/null
+                fi
+                if command -v ip6tables >/dev/null 2>&1; then
+                    if ! ip6tables -C INPUT ! -i lo -p "$proto" --dport "$port" -j DROP 2>/dev/null; then
+                        ip6tables -I INPUT ! -i lo -p "$proto" --dport "$port" -j DROP 2>/dev/null
+                    fi
+                fi
+                _fw_record_add "$KOS_FW_IPT_FILE" "PORT_DROP ${proto} ${port}"
+            fi
+            _fw_install_boot_hook
+            ;;
+        nftables)
+            _fw_record_del "$KOS_FW_NFT_FILE" "PORT_ALLOW ${proto} ${port}"
+            _fw_record_add "$KOS_FW_NFT_FILE" "PORT_DROP ${proto} ${port}"
+            _fw_apply_nft
+            _fw_install_boot_hook
             ;;
         *)
             return 0
@@ -241,16 +484,37 @@ fw_ban_ip() {
     local ip="$1"
     case "$FW_TYPE" in
         ufw)
+            ufw delete allow from "$ip" to any >/dev/null 2>&1 || true
             ufw insert 1 deny from "$ip" to any >/dev/null 2>&1
             ;;
         firewalld)
-            firewall-cmd --permanent --add-rich-rule="rule family='ipv4' source address='${ip}' drop" >/dev/null 2>&1
+            local fam="ipv4"
+            _is_ipv6_addr "$ip" && fam="ipv6"
+            firewall-cmd --permanent --remove-rich-rule="rule family='${fam}' source address='${ip}' accept" >/dev/null 2>&1 || true
+            firewall-cmd --permanent --add-rich-rule="rule family='${fam}' source address='${ip}' drop" >/dev/null 2>&1
             firewall-cmd --reload >/dev/null 2>&1
             ;;
         iptables)
-            if ! iptables -C INPUT -s "$ip" -j DROP 2>/dev/null; then
-                iptables -I INPUT -s "$ip" -j DROP 2>/dev/null
+            local cmd="iptables"
+            if _is_ipv6_addr "$ip"; then
+                command -v ip6tables >/dev/null 2>&1 || { err "系统未安装ip6tables，无法封禁IPv6地址！"; return 1; }
+                cmd="ip6tables"
             fi
+            while "$cmd" -C INPUT -s "$ip" -j ACCEPT 2>/dev/null; do
+                "$cmd" -D INPUT -s "$ip" -j ACCEPT 2>/dev/null || break
+            done
+            if ! "$cmd" -C INPUT -s "$ip" -j DROP 2>/dev/null; then
+                "$cmd" -I INPUT -s "$ip" -j DROP 2>/dev/null
+            fi
+            _fw_record_del "$KOS_FW_IPT_FILE" "IP_ALLOW ${ip}"
+            _fw_record_add "$KOS_FW_IPT_FILE" "IP_DROP ${ip}"
+            _fw_install_boot_hook
+            ;;
+        nftables)
+            _fw_record_del "$KOS_FW_NFT_FILE" "IP_ALLOW ${ip}"
+            _fw_record_add "$KOS_FW_NFT_FILE" "IP_DROP ${ip}"
+            _fw_apply_nft
+            _fw_install_boot_hook
             ;;
         *)
             err "当前系统未检测到可用的本机防火墙，无法执行封禁操作！"
@@ -266,13 +530,27 @@ fw_unban_ip() {
             ufw delete deny from "$ip" to any >/dev/null 2>&1 || true
             ;;
         firewalld)
-            firewall-cmd --permanent --remove-rich-rule="rule family='ipv4' source address='${ip}' drop" >/dev/null 2>&1 || true
+            local fam="ipv4"
+            _is_ipv6_addr "$ip" && fam="ipv6"
+            firewall-cmd --permanent --remove-rich-rule="rule family='${fam}' source address='${ip}' drop" >/dev/null 2>&1 || true
             firewall-cmd --reload >/dev/null 2>&1 || true
             ;;
         iptables)
-            while iptables -C INPUT -s "$ip" -j DROP 2>/dev/null; do
-                iptables -D INPUT -s "$ip" -j DROP 2>/dev/null || break
+            local cmd="iptables"
+            if _is_ipv6_addr "$ip"; then
+                command -v ip6tables >/dev/null 2>&1 || return 1
+                cmd="ip6tables"
+            fi
+            while "$cmd" -C INPUT -s "$ip" -j DROP 2>/dev/null; do
+                "$cmd" -D INPUT -s "$ip" -j DROP 2>/dev/null || break
             done
+            _fw_record_del "$KOS_FW_IPT_FILE" "IP_DROP ${ip}"
+            _fw_install_boot_hook
+            ;;
+        nftables)
+            _fw_record_del "$KOS_FW_NFT_FILE" "IP_DROP ${ip}"
+            _fw_apply_nft
+            _fw_install_boot_hook
             ;;
         *)
             return 1
@@ -284,16 +562,37 @@ fw_allow_ip() {
     local ip="$1"
     case "$FW_TYPE" in
         ufw)
+            ufw delete deny from "$ip" to any >/dev/null 2>&1 || true
             ufw insert 1 allow from "$ip" to any >/dev/null 2>&1
             ;;
         firewalld)
-            firewall-cmd --permanent --add-rich-rule="rule family='ipv4' source address='${ip}' accept" >/dev/null 2>&1
+            local fam="ipv4"
+            _is_ipv6_addr "$ip" && fam="ipv6"
+            firewall-cmd --permanent --remove-rich-rule="rule family='${fam}' source address='${ip}' drop" >/dev/null 2>&1 || true
+            firewall-cmd --permanent --add-rich-rule="rule family='${fam}' source address='${ip}' accept" >/dev/null 2>&1
             firewall-cmd --reload >/dev/null 2>&1
             ;;
         iptables)
-            if ! iptables -C INPUT -s "$ip" -j ACCEPT 2>/dev/null; then
-                iptables -I INPUT -s "$ip" -j ACCEPT 2>/dev/null
+            local cmd="iptables"
+            if _is_ipv6_addr "$ip"; then
+                command -v ip6tables >/dev/null 2>&1 || { err "系统未安装ip6tables，无法添加IPv6白名单！"; return 1; }
+                cmd="ip6tables"
             fi
+            while "$cmd" -C INPUT -s "$ip" -j DROP 2>/dev/null; do
+                "$cmd" -D INPUT -s "$ip" -j DROP 2>/dev/null || break
+            done
+            if ! "$cmd" -C INPUT -s "$ip" -j ACCEPT 2>/dev/null; then
+                "$cmd" -I INPUT -s "$ip" -j ACCEPT 2>/dev/null
+            fi
+            _fw_record_del "$KOS_FW_IPT_FILE" "IP_DROP ${ip}"
+            _fw_record_add "$KOS_FW_IPT_FILE" "IP_ALLOW ${ip}"
+            _fw_install_boot_hook
+            ;;
+        nftables)
+            _fw_record_del "$KOS_FW_NFT_FILE" "IP_DROP ${ip}"
+            _fw_record_add "$KOS_FW_NFT_FILE" "IP_ALLOW ${ip}"
+            _fw_apply_nft
+            _fw_install_boot_hook
             ;;
         *)
             err "当前系统未检测到可用的本机防火墙，无法添加白名单！"
@@ -331,6 +630,19 @@ is_valid_ipv4_or_cidr() {
     local IFS='.'
     read -r a b c d <<< "$ip"
     [ "$a" -le 255 ] && [ "$b" -le 255 ] && [ "$c" -le 255 ] && [ "$d" -le 255 ]
+}
+
+is_valid_ip_or_cidr() {
+    local input="$1"
+    if is_valid_ipv4_or_cidr "$input"; then
+        return 0
+    fi
+    [[ "$input" =~ ^[0-9a-fA-F:]+(/[0-9]{1,3})?$ ]] && [[ "$input" == *:* ]] || return 1
+    if [[ "$input" == */* ]]; then
+        local mask="${input##*/}"
+        [ "$mask" -ge 0 ] && [ "$mask" -le 128 ] 2>/dev/null || return 1
+    fi
+    return 0
 }
 
 # -------------------- 模块调度器（支持本地直跑 + 云端按需热拉取） --------------------
